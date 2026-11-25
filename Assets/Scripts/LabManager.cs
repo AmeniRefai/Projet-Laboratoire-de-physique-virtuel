@@ -26,7 +26,7 @@ public class LabManager : MonoBehaviour
 
     public void MixBlueRed()
     {
-        SetResultColor(Color.magenta);
+        SetResultColor(new Color(0.5f, 0.1f, 0.8f));
     }
 
     public void MixBlueYellow()

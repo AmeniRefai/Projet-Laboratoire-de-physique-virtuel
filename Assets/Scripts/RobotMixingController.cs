@@ -1,317 +1,426 @@
 using UnityEngine;
-using UnityEngine.AI;
+using System.Collections;
 
 public class RobotMixingController : MonoBehaviour
 {
     [Header("Robot")]
-    public NavMeshAgent agent;
-
-    [Header("Mixing")]
+    [Tooltip("The ROOT transform that moves. Do not assign only the animated mesh.")]
+    public Transform robot;
+    [Tooltip("Place this point in front of the result beaker, at the robot's standing height.")]
     public Transform mixingPoint;
+    public Animator animator;
+    public float speed = 1.5f;
+    public float turnSpeed = 7f;
+
+    [Tooltip("Use 180 if the robot model walks backwards when moving toward its destination. Use 0 if it already faces forward.")]
+    public float modelForwardOffset = 180f;
+
+    [Header("Timing")]
+    public float idleBeforeMixing = 0.5f;
+    public float mixingDuration = 2f;
+    public float resultDuration = 2f;
+    public float returnDelay = 1f;
 
     [Header("Result")]
-    public GameObject resultBeaker;
+    public GameObject resultLiquid;
+    public ExperimentUI experimentUI;
+    public PouringController pouringController;
+    public LabManager labManager;
+    public BeakerController blueBeaker;
+    public BeakerController redBeaker;
+    public BeakerController yellowBeaker;
+    public BeakerController resultBeaker;
 
-    // État du mélange
-    private string selectedMix = "";
-    private bool isMixing = false;
-
-    // Position initiale du robot
     private Vector3 initialPosition;
     private Quaternion initialRotation;
+    private Vector3 initialResultScale;
+    private Color initialResultColor = Color.white;
+    private Renderer resultRenderer;
 
-    // Couleur initiale du liquide
-    private Color initialLiquidColor = Color.white;
+    private Vector3 blueInitialScale;
+    private Vector3 redInitialScale;
+    private Vector3 yellowInitialScale;
+    private bool sourceScalesSaved;
+    private bool busy;
+    private Coroutine currentRoutine;
 
-
-    // =========================================================
-    // START
-    // =========================================================
+    private static readonly int IsWalkingHash = Animator.StringToHash("IsWalking");
+    private static readonly int DoMixingHash = Animator.StringToHash("DoMixing");
+    private static readonly int ShowResultHash = Animator.StringToHash("ShowResult");
 
     private void Start()
     {
-        // Sauvegarder la position initiale du robot
-        initialPosition = transform.position;
-        initialRotation = transform.rotation;
+        if (robot == null)
+            robot = transform;
 
-        // Sauvegarder la couleur initiale du liquide
-        if (resultBeaker != null)
+        initialPosition = robot.position;
+        initialRotation = robot.rotation;
+
+        if (animator != null)
+            animator.applyRootMotion = false;
+
+        if (resultLiquid != null)
         {
-            Transform liquid = resultBeaker.transform.Find("Liquid_Result");
+            initialResultScale = resultLiquid.transform.localScale;
+            resultRenderer = resultLiquid.GetComponent<Renderer>();
 
-            if (liquid != null)
-            {
-                Renderer rend = liquid.GetComponent<Renderer>();
+            if (resultRenderer == null)
+                resultRenderer = resultLiquid.GetComponentInChildren<Renderer>();
 
-                if (rend != null)
-                {
-                    initialLiquidColor = rend.material.color;
-                }
-            }
+            if (resultRenderer != null)
+                initialResultColor = resultRenderer.material.color;
+
+            resultLiquid.SetActive(false);
         }
+
+        SaveSourceScales();
+        SetAnimationState(false, false, false);
     }
 
-
-    // =========================================================
-    // BOUTON : BLEU + ROUGE
-    // =========================================================
-
-    public void StartBlueRedMix()
+    public void MixBlueAndRed()
     {
-        selectedMix = "BlueRed";
-
-        Debug.Log("Mélange Bleu + Rouge sélectionné");
-
-        StartRobot();
+        StartMix(new Color(0.5f, 0.1f, 0.8f), blueBeaker, redBeaker);
     }
 
+    public void StartBlueRedMix() => MixBlueAndRed();
 
-    // =========================================================
-    // BOUTON : BLEU + JAUNE
-    // =========================================================
-
-    public void StartBlueYellowMix()
+    public void MixBlueYellow()
     {
-        selectedMix = "BlueYellow";
-
-        Debug.Log("Mélange Bleu + Jaune sélectionné");
-
-        StartRobot();
+        StartMix(Color.green, blueBeaker, yellowBeaker);
     }
 
+    public void StartBlueYellowMix() => MixBlueYellow();
 
-    // =========================================================
-    // BOUTON : ROUGE + JAUNE
-    // =========================================================
-
-    public void StartRedYellowMix()
+    public void MixRedYellow()
     {
-        selectedMix = "RedYellow";
-
-        Debug.Log("Mélange Rouge + Jaune sélectionné");
-
-        StartRobot();
+        StartMix(new Color(1f, 0.5f, 0f), redBeaker, yellowBeaker);
     }
 
+    public void StartRedYellowMix() => MixRedYellow();
 
-    // =========================================================
-    // DÉMARRER LE ROBOT
-    // =========================================================
-
-    private void StartRobot()
+    private void StartMix(Color resultColor, BeakerController first, BeakerController second)
     {
-        if (agent == null)
-        {
-            Debug.LogError("❌ NavMeshAgent manquant !");
+        if (busy)
             return;
-        }
+
+        if (robot == null)
+            robot = transform;
 
         if (mixingPoint == null)
         {
-            Debug.LogError("❌ MixingPoint manquant !");
+            Debug.LogError("RobotMixingController: Assign Mixing Point in the Inspector.");
             return;
         }
 
-        // Si le robot était déjà en train de travailler
-        isMixing = true;
+        if (resultBeaker == null || resultLiquid == null)
+            Debug.LogWarning("Assign Result Beaker and Result Liquid in the Inspector.");
 
-        // Réactiver le robot
-        agent.isStopped = false;
+        if (currentRoutine != null)
+            StopCoroutine(currentRoutine);
 
-        // Aller vers MixingPoint
-        agent.SetDestination(mixingPoint.position);
-
-        Debug.Log("🤖 Robot se dirige vers le point de mélange...");
+        currentRoutine = StartCoroutine(MixRoutine(resultColor, first, second));
     }
 
-
-    // =========================================================
-    // UPDATE
-    // =========================================================
-
-    private void Update()
+    private IEnumerator MixRoutine(Color resultColor, BeakerController first, BeakerController second)
     {
-        if (!isMixing)
-            return;
+        busy = true;
 
-        if (agent == null)
-            return;
+        // 1) Walk to the point placed in front of the result beaker.
+        SetAnimationState(true, false, false);
+        Vector3 destination = mixingPoint.position;
+        destination.y = initialPosition.y;
+        yield return MoveTo(destination);
 
-        // Vérifier que le robot est arrivé
-        if (!agent.pathPending &&
-            agent.remainingDistance <= agent.stoppingDistance)
+        // Face the result beaker (or the mixing point if no result beaker is assigned).
+        Vector3 lookTarget = resultBeaker != null ? resultBeaker.transform.position : mixingPoint.position;
+        yield return RotateTowards(lookTarget);
+
+        // 2) Stop walking, wait briefly, then mix.
+        SetAnimationState(false, false, false);
+        yield return new WaitForSeconds(idleBeforeMixing);
+
+        SetAnimationState(false, true, false);
+
+        if (pouringController != null)
+            pouringController.CreateDrop();
+
+        yield return AnimateSourceLiquids(first, second);
+
+        // Call the lab logic ONCE, after the mixing animation, not every frame.
+        if (labManager != null)
         {
-            if (!agent.hasPath || agent.velocity.sqrMagnitude < 0.01f)
-            {
-                MakeMix();
-            }
+            if (first == blueBeaker && second == redBeaker)
+                labManager.MixBlueRed();
+            else if (first == blueBeaker && second == yellowBeaker)
+                labManager.MixBlueYellow();
+            else
+                labManager.MixRedYellow();
         }
+
+        SetAnimationState(false, false, true);
+
+        // 3) Reveal and color the liquid in the result beaker.
+        if (resultLiquid != null)
+            yield return AnimateResult(resultColor);
+
+        // 4) Show the experiment result.
+        ShowResultMessage(first, second);
+
+        yield return new WaitForSeconds(returnDelay);
+
+        // 5) Return to the exact starting position and rotation.
+        SetAnimationState(true, false, false);
+        yield return MoveTo(initialPosition);
+        yield return RotateToInitial();
+
+        SetAnimationState(false, false, false);
+        busy = false;
+        currentRoutine = null;
     }
 
-
-    // =========================================================
-    // EFFECTUER LE MÉLANGE
-    // =========================================================
-
-    private void MakeMix()
+    private IEnumerator MoveTo(Vector3 destination)
     {
-        if (resultBeaker == null)
-        {
-            Debug.LogError("❌ Beaker_Result manquant !");
-            isMixing = false;
-            return;
-        }
+        destination.y = initialPosition.y;
 
-        // Chercher Liquid_Result à l'intérieur de Beaker_Result
-        Transform liquid = resultBeaker.transform.Find("Liquid_Result");
-
-        if (liquid == null)
+        while (Vector3.Distance(robot.position, destination) > 0.03f)
         {
-            Debug.LogError(
-                "❌ Liquid_Result introuvable dans Beaker_Result !"
+            Vector3 direction = destination - robot.position;
+            direction.y = 0f;
+
+            if (direction.sqrMagnitude > 0.0001f)
+                RotateStep(direction);
+
+            robot.position = Vector3.MoveTowards(
+                robot.position,
+                destination,
+                speed * Time.deltaTime
             );
 
-            isMixing = false;
-            return;
+            yield return null;
         }
 
-        Renderer rend = liquid.GetComponent<Renderer>();
-
-        if (rend == null)
-        {
-            Debug.LogError(
-                "❌ Liquid_Result n'a pas de Renderer !"
-            );
-
-            isMixing = false;
-            return;
-        }
-
-
-        // =====================================================
-        // BLEU + ROUGE = VIOLET
-        // =====================================================
-
-        if (selectedMix == "BlueRed")
-        {
-            rend.material.color = Color.magenta;
-
-            Debug.Log("🟣 Bleu + Rouge = Violet");
-        }
-
-
-        // =====================================================
-        // BLEU + JAUNE = VERT
-        // =====================================================
-
-        else if (selectedMix == "BlueYellow")
-        {
-            rend.material.color = Color.green;
-
-            Debug.Log("🟢 Bleu + Jaune = Vert");
-        }
-
-
-        // =====================================================
-        // ROUGE + JAUNE = ORANGE
-        // =====================================================
-
-        else if (selectedMix == "RedYellow")
-        {
-            rend.material.color = new Color(1f, 0.5f, 0f);
-
-            Debug.Log("🟠 Rouge + Jaune = Orange");
-        }
-
-
-        // Mélange terminé
-        isMixing = false;
-
-        selectedMix = "";
-
-        // Arrêter le robot
-        agent.isStopped = true;
-
-        Debug.Log("✅ Mélange terminé !");
+        robot.position = destination;
     }
 
+    private IEnumerator RotateTowards(Vector3 target)
+    {
+        Vector3 direction = target - robot.position;
+        direction.y = 0f;
 
-    // =========================================================
-    // RESET COMPLET
-    // =========================================================
+        if (direction.sqrMagnitude < 0.0001f)
+            yield break;
+
+        Quaternion targetRotation = GetFacingRotation(direction);
+
+        while (Quaternion.Angle(robot.rotation, targetRotation) > 1f)
+        {
+            robot.rotation = Quaternion.Slerp(
+                robot.rotation,
+                targetRotation,
+                turnSpeed * Time.deltaTime
+            );
+            yield return null;
+        }
+
+        robot.rotation = targetRotation;
+    }
+
+    private void RotateStep(Vector3 direction)
+    {
+        Quaternion targetRotation = GetFacingRotation(direction);
+        robot.rotation = Quaternion.Slerp(
+            robot.rotation,
+            targetRotation,
+            turnSpeed * Time.deltaTime
+        );
+    }
+
+    private Quaternion GetFacingRotation(Vector3 direction)
+    {
+        return Quaternion.LookRotation(direction.normalized) *
+               Quaternion.Euler(0f, modelForwardOffset, 0f);
+    }
+
+    private IEnumerator RotateToInitial()
+    {
+        while (Quaternion.Angle(robot.rotation, initialRotation) > 1f)
+        {
+            robot.rotation = Quaternion.Slerp(
+                robot.rotation,
+                initialRotation,
+                turnSpeed * Time.deltaTime
+            );
+            yield return null;
+        }
+
+        robot.rotation = initialRotation;
+    }
+
+    private IEnumerator AnimateSourceLiquids(BeakerController first, BeakerController second)
+    {
+        float elapsed = 0f;
+
+        while (elapsed < mixingDuration)
+        {
+            elapsed += Time.deltaTime;
+            float progress = Mathf.Clamp01(elapsed / mixingDuration);
+
+            ScaleLiquid(first, progress);
+            ScaleLiquid(second, progress);
+
+            yield return null;
+        }
+
+        ScaleLiquid(first, 1f);
+        ScaleLiquid(second, 1f);
+    }
+
+    private void ScaleLiquid(BeakerController beaker, float progress)
+    {
+        if (beaker == null || beaker.liquidRenderer == null)
+            return;
+
+        Vector3 startScale = GetSavedScale(beaker);
+        Vector3 endScale = new Vector3(startScale.x, 0.02f, startScale.z);
+
+        beaker.liquidRenderer.transform.localScale =
+            Vector3.Lerp(startScale, endScale, progress);
+    }
+
+    private Vector3 GetSavedScale(BeakerController beaker)
+    {
+        if (beaker == blueBeaker) return blueInitialScale;
+        if (beaker == redBeaker) return redInitialScale;
+        if (beaker == yellowBeaker) return yellowInitialScale;
+        return Vector3.one;
+    }
+
+    private IEnumerator AnimateResult(Color targetColor)
+    {
+        if (resultRenderer == null && resultLiquid != null)
+        {
+            resultRenderer = resultLiquid.GetComponent<Renderer>();
+            if (resultRenderer == null)
+                resultRenderer = resultLiquid.GetComponentInChildren<Renderer>();
+        }
+
+        resultLiquid.SetActive(true);
+        resultLiquid.transform.localScale =
+            new Vector3(initialResultScale.x, 0.02f, initialResultScale.z);
+
+        float elapsed = 0f;
+        while (elapsed < resultDuration)
+        {
+            elapsed += Time.deltaTime;
+            float progress = Mathf.Clamp01(elapsed / resultDuration);
+
+            resultLiquid.transform.localScale = Vector3.Lerp(
+                new Vector3(initialResultScale.x, 0.02f, initialResultScale.z),
+                initialResultScale,
+                progress
+            );
+
+            if (resultRenderer != null)
+                resultRenderer.material.color = Color.Lerp(initialResultColor, targetColor, progress);
+
+            yield return null;
+        }
+
+        resultLiquid.transform.localScale = initialResultScale;
+
+        if (resultRenderer != null)
+            resultRenderer.material.color = targetColor;
+    }
+
+    private void ShowResultMessage(BeakerController first, BeakerController second)
+    {
+        if (experimentUI == null)
+            return;
+
+        if (first == blueBeaker && second == redBeaker)
+            experimentUI.ShowBlueRed();
+        else if (first == blueBeaker && second == yellowBeaker)
+            experimentUI.ShowBlueYellow();
+        else
+            experimentUI.ShowRedYellow();
+    }
+
+    private void SaveSourceScales()
+    {
+        if (blueBeaker != null && blueBeaker.liquidRenderer != null)
+            blueInitialScale = blueBeaker.liquidRenderer.transform.localScale;
+
+        if (redBeaker != null && redBeaker.liquidRenderer != null)
+            redInitialScale = redBeaker.liquidRenderer.transform.localScale;
+
+        if (yellowBeaker != null && yellowBeaker.liquidRenderer != null)
+            yellowInitialScale = yellowBeaker.liquidRenderer.transform.localScale;
+
+        sourceScalesSaved = true;
+    }
+
+    private void SetAnimationState(bool walking, bool mixing, bool showingResult)
+    {
+        if (animator == null)
+            return;
+
+        animator.SetBool(IsWalkingHash, walking);
+        animator.SetBool(DoMixingHash, mixing);
+        animator.SetBool(ShowResultHash, showingResult);
+    }
+
+    public void ResetExperiment()
+    {
+        if (currentRoutine != null)
+            StopCoroutine(currentRoutine);
+
+        StopAllCoroutines();
+        currentRoutine = null;
+        busy = false;
+
+        if (robot == null)
+            robot = transform;
+
+        robot.position = initialPosition;
+        robot.rotation = initialRotation;
+
+        SetAnimationState(false, false, false);
+
+        if (resultLiquid != null)
+        {
+            resultLiquid.SetActive(false);
+            resultLiquid.transform.localScale = initialResultScale;
+
+            if (resultRenderer != null)
+                resultRenderer.material.color = initialResultColor;
+        }
+
+        if (sourceScalesSaved)
+        {
+            ResetSource(blueBeaker, blueInitialScale);
+            ResetSource(redBeaker, redInitialScale);
+            ResetSource(yellowBeaker, yellowInitialScale);
+        }
+
+        if (labManager != null)
+            labManager.ResetExperiment();
+
+        Debug.Log("Experiment Reset!");
+    }
+
+    private void ResetSource(BeakerController beaker, Vector3 savedScale)
+    {
+        if (beaker == null)
+            return;
+
+        beaker.ResetLiquid();
+
+        if (beaker.liquidRenderer != null)
+            beaker.liquidRenderer.transform.localScale = savedScale;
+    }
 
     public void ResetRobot()
     {
-        Debug.Log("🔄 Reset du robot et du mélange");
-
-
-        // -----------------------------------------------------
-        // 1. Arrêter le mélange
-        // -----------------------------------------------------
-
-        isMixing = false;
-
-        selectedMix = "";
-
-
-        // -----------------------------------------------------
-        // 2. Arrêter le NavMeshAgent
-        // -----------------------------------------------------
-
-        if (agent != null)
-        {
-            agent.isStopped = true;
-
-            agent.ResetPath();
-
-            agent.velocity = Vector3.zero;
-        }
-
-
-        // -----------------------------------------------------
-        // 3. Remettre le robot à sa position initiale
-        // -----------------------------------------------------
-
-        transform.position = initialPosition;
-
-        transform.rotation = initialRotation;
-
-
-        // -----------------------------------------------------
-        // 4. Remettre le robot en état de déplacement
-        // -----------------------------------------------------
-
-        if (agent != null)
-        {
-            agent.Warp(initialPosition);
-
-            agent.isStopped = false;
-        }
-
-
-        // -----------------------------------------------------
-        // 5. Remettre le liquide à sa couleur initiale
-        // -----------------------------------------------------
-
-        if (resultBeaker != null)
-        {
-            Transform liquid =
-                resultBeaker.transform.Find("Liquid_Result");
-
-            if (liquid != null)
-            {
-                Renderer rend =
-                    liquid.GetComponent<Renderer>();
-
-                if (rend != null)
-                {
-                    rend.material.color =
-                        initialLiquidColor;
-                }
-            }
-        }
-
-
-        Debug.Log("✅ Reset terminé !");
+        ResetExperiment();
     }
 }
